@@ -1,0 +1,277 @@
+# DeFi Lending & Borrowing DApp
+
+This repository contains a simple DeFi lending-borrowing application (Task-3) with:
+
+- Smart contracts (Solidity) implementing a lending pool with dynamic interest-rate model
+- A Hardhat deployment script for local testing and Sepolia deployment
+- A single-file React frontend (previewable) that connects via MetaMask and Ethers.js
+
+---
+
+## Project structure (in this single-file preview)
+
+```
+/ (root)
+├─ contracts/
+│  ├─ SimpleERC20.sol
+│  └─ LendingPool.sol
+├─ scripts/
+│  └─ deploy.js
+├─ hardhat.config.js
+├─ package.json
+└─ frontend/
+   └─ src/
+      └─ App.jsx
+```
+
+---
+
+## 1) Smart Contracts
+
+### contracts/SimpleERC20.sol
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+
+contract SimpleERC20 is ERC20 {
+    constructor(string memory name_, string memory symbol_, uint256 initialSupply) ERC20(name_, symbol_) {
+        _mint(msg.sender, initialSupply * 10 ** decimals());
+    }
+}
+```
+
+
+### contracts/LendingPool.sol
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+
+/// @notice Simple lending pool with an interest rate model based on utilization.
+/// Not production-ready. Educational / internship demo only.
+contract LendingPool is ReentrancyGuard, Ownable {
+    IERC20 public asset; // token used for lend/borrow
+
+    uint256 public totalBorrows; // principal outstanding
+    uint256 public totalReserves; // protocol reserves (from interest)
+    uint256 public totalSupply; // supplied tokens (not shares) currently deposited
+
+    // interest index (accumulates interest). Stored with 1e18 precision.
+    uint256 public interestIndex = 1e18;
+    uint256 public lastAccrualTimestamp;
+
+    // Interest model parameters (per-second) scaled by 1e18
+    uint256 public baseRatePerSec; // e.g., 0.02/year -> ~6.34e-10 per sec scaled
+    uint256 public slopePerSec;    // slope for utilization increase
+
+    event Deposit(address indexed user, uint256 amount);
+    event Withdraw(address indexed user, uint256 amount);
+    event Borrow(address indexed borrower, uint256 amount);
+    event Repay(address indexed payer, uint256 amount);
+
+    mapping(address => uint256) public balances; // user deposited principal (not share)
+    mapping(address => uint256) public borrowBalances; // borrow principal per user (tracked without interest)
+
+    constructor(address _asset, uint256 _baseRatePerYear, uint256 _slopePerYear) {
+        asset = IERC20(_asset);
+        lastAccrualTimestamp = block.timestamp;
+        // convert per-year rates (1e18) to per-second
+        // Input _baseRatePerYear and _slopePerYear expected in ray (1e18) annual
+        baseRatePerSec = _baseRatePerYear / 365 days;
+        slopePerSec = _slopePerYear / 365 days;
+    }
+
+    // --------- Interest logic ---------
+    function utilization() public view returns (uint256) {
+        if (totalSupply == 0) return 0;
+        // utilization = totalBorrows / totalSupply
+        return (totalBorrows * 1e18) / totalSupply;
+    }
+
+    function currentBorrowRatePerSec() public view returns (uint256) {
+        // simple linear model: rate = base + slope * utilization
+        uint256 util = utilization(); // 1e18
+        return baseRatePerSec + ((slopePerSec * util) / 1e18);
+    }
+
+    /// @notice Accrue interest to interestIndex and update totals
+    function accrueInterest() public {
+        uint256 timestamp = block.timestamp;
+        if (timestamp == lastAccrualTimestamp) return;
+        uint256 delta = timestamp - lastAccrualTimestamp;
+        uint256 borrowRate = currentBorrowRatePerSec(); // per-second ray
+
+        // interest factor = 1 + borrowRate * delta
+        uint256 interestFactor = 1e18 + (borrowRate * delta);
+
+        // update interestIndex: interestIndex *= interestFactor
+        interestIndex = (interestIndex * interestFactor) / 1e18;
+
+        // increase totalBorrows by interest
+        uint256 newTotalBorrows = (totalBorrows * interestFactor) / 1e18;
+        uint256 interestAccrued = newTotalBorrows - totalBorrows;
+
+        // allocate a portion of interest to reserves (e.g., 10%)
+        uint256 reserves = (interestAccrued * 10) / 100; // 10%
+        totalReserves += reserves;
+        totalBorrows = newTotalBorrows - reserves;
+
+        lastAccrualTimestamp = timestamp;
+    }
+
+    // --------- User actions ---------
+    function deposit(uint256 amount) external nonReentrant {
+        require(amount > 0, "zero amount");
+        accrueInterest();
+        // transfer tokens in
+        require(asset.transferFrom(msg.sender, address(this), amount), "transfer failed");
+
+        balances[msg.sender] += amount;
+        totalSupply += amount;
+
+        emit Deposit(msg.sender, amount);
+    }
+
+    function withdraw(uint256 amount) external nonReentrant {
+        require(amount > 0, "zero amount");
+        accrueInterest();
+        require(balances[msg.sender] >= amount, "insufficient balance");
+        // ensure pool has liquidity (ignores complex liquidation)
+        require(asset.balanceOf(address(this)) >= amount, "not enough liquidity in pool");
+
+        balances[msg.sender] -= amount;
+        totalSupply -= amount;
+        require(asset.transfer(msg.sender, amount), "transfer out failed");
+
+        emit Withdraw(msg.sender, amount);
+    }
+
+    function borrow(uint256 amount) external nonReentrant {
+        require(amount > 0, "zero amount");
+        accrueInterest();
+        // simplistic collateral: user's deposited balance must be >= 150% of borrow
+        uint256 collateral = balances[msg.sender];
+        require(collateral * 100 >= amount * 150, "insufficient collateral");
+        require(asset.balanceOf(address(this)) >= amount, "insufficient liquidity");
+
+        borrowBalances[msg.sender] += amount;
+        totalBorrows += amount;
+
+        require(asset.transfer(msg.sender, amount), "borrow transfer failed");
+
+        emit Borrow(msg.sender, amount);
+    }
+
+    function repay(uint256 amount) external nonReentrant {
+        require(amount > 0, "zero amount");
+        accrueInterest();
+        uint256 owe = borrowBalances[msg.sender];
+        require(owe > 0, "nothing to repay");
+        uint256 pay = amount > owe ? owe : amount;
+
+        require(asset.transferFrom(msg.sender, address(this), pay), "transfer failed");
+
+        borrowBalances[msg.sender] -= pay;
+        totalBorrows -= pay;
+
+        emit Repay(msg.sender, pay);
+    }
+
+    // Owner can withdraw reserves (for demo)
+    function withdrawReserves(address to, uint256 amount) external onlyOwner {
+        require(amount <= totalReserves, "exceeds reserves");
+        totalReserves -= amount;
+        require(asset.transfer(to, amount), "transfer failed");
+    }
+
+    // Helpers for frontend
+    function getAccountData(address user) external view returns (
+        uint256 supplied,
+        uint256 borrowed,
+        uint256 util,
+        uint256 borrowRatePerYear
+    ) {
+        supplied = balances[user];
+        borrowed = borrowBalances[user];
+        util = utilization();
+        // annualize per-second rate approx: ratePerYear = borrowRatePerSec * secondsPerYear
+        uint256 perSec = currentBorrowRatePerSec();
+        borrowRatePerYear = (perSec * 365 days) / 1e18; // in ray (1e18) representing e.g., 0.05 = 0.05*1e18
+    }
+}
+```
+
+**Notes on the contract**:
+- Very simplified model for teaching: no interest-on-top-of-borrowBalances tracking per-user (we track principal only). Interest accrues to `totalBorrows` and `totalReserves` globally. For production, you'd track per-user indexes.
+- Linear interest model: `rate = base + slope * utilization` where utilization = borrows / supply.
+- Collateral check is simplistic (150% requirement). No liquidation mechanism included.
+
+---
+
+## 2) Hardhat deployment script
+
+### hardhat.config.js
+```js
+require("@nomiclabs/hardhat-ethers");
+require('dotenv').config();
+
+module.exports = {
+  solidity: "0.8.20",
+  networks: {
+    hardhat: {},
+    sepolia: {
+      url: process.env.SEPOLIA_RPC_URL || "",
+      accounts: process.env.DEPLOYER_PRIVATE_KEY ? [process.env.DEPLOYER_PRIVATE_KEY] : []
+    }
+  }
+};
+```
+
+
+### scripts/deploy.js
+```js
+const hre = require("hardhat");
+
+async function main() {
+  const [deployer] = await hre.ethers.getSigners();
+  console.log("Deploying with:", deployer.address);
+
+  // 1) Deploy a mock token (e.g., DAI-like)
+  const Token = await hre.ethers.getContractFactory("SimpleERC20");
+  const token = await Token.deploy("Demo Stable", "DST", hre.ethers.utils.parseUnits("1000000", 18));
+  await token.deployed();
+  console.log("Token deployed to:", token.address);
+
+  // 2) Deploy lending pool with base rate 2% per year and slope 20% per year (scaled by 1e18)
+  const ray = (n) => hre.ethers.BigNumber.from(Math.floor(n * 1e18).toString());
+  const base = ray(0.02);
+  const slope = ray(0.20);
+
+  const Pool = await hre.ethers.getContractFactory("LendingPool");
+  const pool = await Pool.deploy(token.address, base, slope);
+  await pool.deployed();
+  console.log("Pool deployed to:", pool.address);
+
+  // Fund pool initially with some tokens from deployer
+  const fundAmount = hre.ethers.utils.parseUnits("10000", 18);
+  await token.transfer(pool.address, fundAmount);
+  console.log("Funded pool with:", fundAmount.toString());
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+```
+
+**Run locally (Hardhat network)**:
+```bash
+npm install
+npx hardhat node # in one terminal
+# in another terminal
+npx
